@@ -1,0 +1,404 @@
+import logging
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler, CallbackQueryHandler
+import sqlite3
+import datetime
+import urllib.parse
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+
+# Состояния для ConversationHandler
+OBJECT_NAME, CONTACT, ADDRESS, TASK, ASSIGNEE = range(5)
+
+# Список администраторов (добавь сюда ID админов)
+ADMIN_IDS = [123456789, 987654321]  # Замени на реальные ID админов
+
+# Инициализация базы данных
+def init_db():
+    conn = sqlite3.connect('tasks.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            object_name TEXT NOT NULL,
+            contact TEXT NOT NULL,
+            address TEXT NOT NULL,
+            task TEXT NOT NULL,
+            assignee TEXT,
+            assignee_username TEXT,
+            status TEXT DEFAULT 'новая',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            user_id INTEGER,
+            username TEXT
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+# Проверка является ли пользователь админом
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+# Создание ссылки на Яндекс.Карты
+def create_yandex_maps_link(address):
+    encoded_address = urllib.parse.quote(address)
+    return f"https://yandex.ru/maps/?text={encoded_address}"
+
+# Команда /start
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.message.from_user
+    welcome_text = f"""
+👋 Привет, {user.first_name}!
+
+Это бот для сбора заявок. Используйте команды:
+
+/start - показать это сообщение
+/newtask - создать новую заявку
+/mytasks - посмотреть мои заявки
+
+{'/alltasks - посмотреть все заявки (админ)' if is_admin(user.id) else ''}
+{'/findtask - найти заявки по исполнителю (админ)' if is_admin(user.id) else ''}
+
+Для начала создания заявки нажмите /newtask
+    """
+    await update.message.reply_text(welcome_text)
+
+# Начало создания заявки
+async def new_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📝 Начнем создание новой заявки!\n\n"
+        "Введите **название объекта**:"
+    )
+    return OBJECT_NAME
+
+# Получение названия объекта
+async def get_object_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['object_name'] = update.message.text
+    await update.message.reply_text(
+        "📞 Теперь введите **контактные данные** (телефон, email или Telegram):"
+    )
+    return CONTACT
+
+# Получение контакта
+async def get_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['contact'] = update.message.text
+    
+    # Предлагаем кнопку для отправки местоположения
+    location_keyboard = KeyboardButton("📍 Отправить местоположение", request_location=True)
+    reply_markup = ReplyKeyboardMarkup([[location_keyboard]], resize_keyboard=True, one_time_keyboard=True)
+    
+    await update.message.reply_text(
+        "🏠 Введите **адрес объекта** или отправьте местоположение:\n"
+        "Адрес будет автоматически преобразован в ссылку Яндекс.Карт",
+        reply_markup=reply_markup
+    )
+    return ADDRESS
+
+# Получение адреса
+async def get_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.location:
+        # Если пользователь отправил местоположение
+        lat = update.message.location.latitude
+        lon = update.message.location.longitude
+        address = f"📍 Координаты: {lat}, {lon}"
+        maps_link = f"https://yandex.ru/maps/?pt={lon},{lat}&z=17&l=map"
+    else:
+        address = update.message.text
+        maps_link = create_yandex_maps_link(address)
+    
+    context.user_data['address'] = address
+    context.user_data['maps_link'] = maps_link
+    await update.message.reply_text(
+        "📋 Теперь опишите **задачу** (что нужно сделать):"
+    )
+    return TASK
+
+# Получение задачи
+async def get_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['task'] = update.message.text
+    await update.message.reply_text(
+        "👤 Введите **исполнителя** (ФИО, username или отдел):\n"
+        "Или напишите 'не назначен', если исполнитель пока не определен"
+    )
+    return ASSIGNEE
+
+# Получение исполнителя и сохранение заявки
+async def get_assignee(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['assignee'] = update.message.text
+    user = update.message.from_user
+    
+    # Сохраняем в базу данных
+    conn = sqlite3.connect('tasks.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO tasks (object_name, contact, address, task, assignee, user_id, username)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        context.user_data['object_name'],
+        context.user_data['contact'],
+        context.user_data['address'],
+        context.user_data['task'],
+        context.user_data['assignee'],
+        user.id,
+        user.username
+    ))
+    task_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    
+    # Формируем итоговое сообщение с кнопками
+    task_text = f"""
+✅ **Заявка создана!**
+
+🏢 **Объект:** {context.user_data['object_name']}
+📞 **Контакт:** {context.user_data['contact']}
+🏠 **Адрес:** {context.user_data['address']}
+📋 **Задача:** {context.user_data['task']}
+👤 **Исполнитель:** {context.user_data['assignee']}
+🟢 **Статус:** новая
+
+👤 **Автор:** {user.first_name} (@{user.username if user.username else 'без username'})
+🕐 **Создано:** {datetime.datetime.now().strftime('%d.%m.%Y %H:%M')}
+    """
+    
+    # Создаем инлайн-кнопки
+    keyboard = [
+        [InlineKeyboardButton("🗺️ Открыть в Яндекс.Картах", url=context.user_data['maps_link'])],
+        [InlineKeyboardButton("📤 Переслать исполнителю", callback_data=f"forward_{task_id}")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await update.message.reply_text(
+        task_text,
+        parse_mode='Markdown',
+        reply_markup=reply_markup
+    )
+    
+    # Очищаем данные пользователя
+    context.user_data.clear()
+    return ConversationHandler.END
+
+# Обработка нажатий на инлайн-кнопки
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    data = query.data
+    
+    if data.startswith("forward_"):
+        task_id = int(data.split("_")[1])
+        
+        # Получаем данные заявки из БД
+        conn = sqlite3.connect('tasks.db')
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM tasks WHERE id = ?', (task_id,))
+        task = cursor.fetchone()
+        conn.close()
+        
+        if task:
+            # Формируем сообщение для пересылки
+            forward_text = f"""
+📋 **Новая заявка для вас!**
+
+🏢 **Объект:** {task[1]}
+📞 **Контакт:** {task[2]}
+🏠 **Адрес:** {task[3]}
+📋 **Задача:** {task[4]}
+👤 **Исполнитель:** {task[5]}
+🟢 **Статус:** {task[7]}
+
+👤 **Автор:** {task[9] if task[9] else 'ID: ' + str(task[8])}
+🕐 **Создано:** {datetime.datetime.strptime(task[7], '%Y-%m-%d %H:%M:%S').strftime('%d.%m.%Y %H:%M')}
+            """
+            
+            # Создаем ссылку на Яндекс.Карты для адреса
+            maps_link = create_yandex_maps_link(task[3])
+            
+            keyboard = [
+                [InlineKeyboardButton("🗺️ Открыть в Яндекс.Картах", url=maps_link)],
+                [InlineKeyboardButton("✅ Взять в работу", callback_data=f"take_{task_id}")]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            
+            await query.message.reply_text(
+                "✅ Заявка переслана! Исполнитель получит уведомление.",
+                parse_mode='Markdown'
+            )
+            
+            # Здесь должна быть логика отправки исполнителю
+            # Пока просто отправляем в тот же чат для демонстрации
+            await query.message.reply_text(
+                f"🔔 **Уведомление для исполнителя:**\n{forward_text}",
+                parse_mode='Markdown',
+                reply_markup=reply_markup
+            )
+        else:
+            await query.message.reply_text("❌ Заявка не найдена")
+
+# Функция для ручной пересылки заявки
+async def forward_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text(
+            "📤 **Пересылка заявки исполнителю**\n\n"
+            "Использование: /forward [ID_заявки] [@username_исполнителя]\n"
+            "Пример: /forward 15 @ivanov\n"
+            "Пример: /forward 15 Иванов Иван"
+        )
+        return
+    
+    if len(context.args) < 2:
+        await update.message.reply_text("❌ Укажите ID заявки и исполнителя")
+        return
+    
+    task_id = context.args[0]
+    assignee = ' '.join(context.args[1:])
+    
+    # Получаем данные заявки из БД
+    conn = sqlite3.connect('tasks.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM tasks WHERE id = ?', (task_id,))
+    task = cursor.fetchone()
+    
+    if not task:
+        await update.message.reply_text("❌ Заявка не найдена")
+        return
+    
+    # Обновляем исполнителя в БД
+    cursor.execute('UPDATE tasks SET assignee = ? WHERE id = ?', (assignee, task_id))
+    conn.commit()
+    conn.close()
+    
+    # Формируем сообщение для исполнителя
+    task_text = f"""
+📋 **Новая заявка для вас!**
+
+🏢 **Объект:** {task[1]}
+📞 **Контакт:** {task[2]}
+🏠 **Адрес:** {task[3]}
+📋 **Задача:** {task[4]}
+👤 **Исполнитель:** {assignee}
+🟢 **Статус:** новая
+
+👤 **Автор:** {task[9] if task[9] else 'ID: ' + str(task[8])}
+🕐 **Создано:** {datetime.datetime.strptime(task[7], '%Y-%m-%d %H:%M:%S').strftime('%d.%m.%Y %H:%M')}
+    """
+    
+    maps_link = create_yandex_maps_link(task[3])
+    
+    keyboard = [
+        [InlineKeyboardButton("🗺️ Открыть в Яндекс.Картах", url=maps_link)],
+        [InlineKeyboardButton("✅ Взять в работу", callback_data=f"take_{task_id}")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await update.message.reply_text(
+        f"✅ Заявка #{task_id} переслана исполнителю: {assignee}",
+        parse_mode='Markdown',
+        reply_markup=reply_markup
+    )
+
+# Показать мои заявки
+async def my_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.message.from_user
+    conn = sqlite3.connect('tasks.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC', (user.id,))
+    tasks = cursor.fetchall()
+    conn.close()
+    
+    if not tasks:
+        await update.message.reply_text("📭 У вас пока нет созданных заявок.")
+        return
+    
+    tasks_text = "📋 **Ваши заявки:**\n\n"
+    for task in tasks:
+        status_emoji = "🟢" if task[7] == 'новая' else "🟡" if task[7] == 'в работе' else "🔴"
+        maps_link = create_yandex_maps_link(task[3])
+        
+        tasks_text += f"""
+🏢 **Объект:** {task[1]}
+📞 **Контакт:** {task[2]}
+🏠 **Адрес:** [{task[3]}]({maps_link})
+📋 **Задача:** {task[4]}
+👤 **Исполнитель:** {task[5]}
+{status_emoji} **Статус:** {task[7]}
+🕐 **Создано:** {datetime.datetime.strptime(task[8], '%Y-%m-%d %H:%M:%S').strftime('%d.%m.%Y %H:%M')}
+────────────────────
+        """
+    
+    await update.message.reply_text(tasks_text, parse_mode='Markdown')
+
+# Показать все заявки (только для админов)
+async def all_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.message.from_user
+    
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ У вас нет прав для просмотра всех заявок.")
+        return
+    
+    conn = sqlite3.connect('tasks.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM tasks ORDER BY created_at DESC')
+    tasks = cursor.fetchall()
+    conn.close()
+    
+    if not tasks:
+        await update.message.reply_text("📭 Заявок пока нет.")
+        return
+    
+    tasks_text = "📋 **Все заявки:**\n\n"
+    for task in tasks:
+        status_emoji = "🟢" if task[7] == 'новая' else "🟡" if task[7] == 'в работе' else "🔴"
+        maps_link = create_yandex_maps_link(task[3])
+        
+        tasks_text += f"""
+🏢 **Объект:** {task[1]}
+📞 **Контакт:** {task[2]}
+🏠 **Адрес:** [{task[3]}]({maps_link})
+📋 **Задача:** {task[4]}
+👤 **Исполнитель:** {task[5]}
+{status_emoji} **Статус:** {task[7]}
+👤 **Автор:** {task[9] if task[9] else 'ID: ' + str(task[8])}
+🕐 **Создано:** {datetime.datetime.strptime(task[8], '%Y-%m-%d %H:%M:%S').strftime('%d.%m.%Y %H:%M')}
+────────────────────
+        """
+    
+    if len(tasks_text) > 4096:
+        for i in range(0, len(tasks_text), 4096):
+            await update.message.reply_text(tasks_text[i:i+4096], parse_mode='Markdown')
+    else:
+        await update.message.reply_text(tasks_text, parse_mode='Markdown')
+
+# Основная функция
+def main():
+    application = Application.builder().token("YOUR_BOT_TOKEN").build()
+    
+    init_db()
+    
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler('newtask', new_task)],
+        states={
+            OBJECT_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_object_name)],
+            CONTACT: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_contact)],
+            ADDRESS: [MessageHandler(filters.TEXT | filters.LOCATION, get_address)],
+            TASK: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_task)],
+            ASSIGNEE: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_assignee)]
+        },
+        fallbacks=[CommandHandler('cancel', cancel)]
+    )
+    
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("mytasks", my_tasks))
+    application.add_handler(CommandHandler("alltasks", all_tasks))
+    application.add_handler(CommandHandler("forward", forward_task))
+    application.add_handler(conv_handler)
+    application.add_handler(CallbackQueryHandler(button_handler))
+    
+    application.run_polling()
+
+if __name__ == '__main__':
+    main()
